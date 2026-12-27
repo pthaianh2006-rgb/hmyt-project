@@ -11,6 +11,38 @@ def require(condition, message):
         raise ValueError(message)
 
 
+
+def validate_manifest(path, split):
+    """Validate private keys and the exact declared roles without logging identifiers."""
+    expected = {item['role']: item for item in split}
+    require(len(expected) == len(split), 'Duplicate role in split summary')
+    groups, counts, keys = {}, {}, set()
+    with path.open(encoding='utf-8-sig', newline='') as handle:
+        reader = csv.DictReader(handle)
+        required = {'patient_id', 'role', 'cxr_filename'}
+        require(required.issubset(reader.fieldnames or []), 'Missing manifest columns')
+        for row in reader:
+            require(None not in row, 'Malformed manifest row')
+            patient, role, filename = (row.get(name) for name in ('patient_id', 'role', 'cxr_filename'))
+            require(all(value is not None and value.strip() for value in (patient, role, filename)),
+                    'Empty manifest key or role')
+            require(role in expected, 'Unexpected manifest role')
+            require(all(value == value.strip() for value in (patient, role, filename)),
+                    'Manifest keys contain surrounding whitespace')
+            key = (patient, filename)
+            require(key not in keys, 'Duplicate examination key')
+            keys.add(key)
+            groups.setdefault(role, set()).add(patient)
+            counts[role] = counts.get(role, 0) + 1
+    require(set(groups) == set(expected), 'Missing manifest role')
+    for left, right in combinations(groups, 2):
+        require(groups[left].isdisjoint(groups[right]), 'Patient-role overlap')
+    for role, item in expected.items():
+        require(len(groups[role]) == item['patients'], 'Patient count differs from split summary')
+        require(counts[role] == item['images'], 'Image count differs from split summary')
+    return keys
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--manifest',type=Path)
@@ -40,17 +72,7 @@ def main():
     require(sum(x['positive_images'] for x in split)==9861, 'Aggregate verification failed')
     out['split_totals']={'images':71589,'patients':24689,'positive_images':9861}
     if args.manifest:
-        groups={};counts={};keys=set()
-        with args.manifest.open(encoding='utf-8-sig',newline='') as f:
-            for row in csv.DictReader(f):
-                patient=row['patient_id'];role=row['role'];key=(patient,row['cxr_filename'])
-                require(key not in keys, 'Duplicate examination key')
-                keys.add(key);groups.setdefault(role,set()).add(patient);counts[role]=counts.get(role,0)+1
-        for left,right in combinations(groups,2):
-            require(groups[left].isdisjoint(groups[right]), 'Patient-role overlap')
-        for item in split:
-            require(len(groups[item['role']])==item['patients'], 'Aggregate verification failed')
-            require(counts[item['role']]==item['images'], 'Aggregate verification failed')
+        keys=validate_manifest(args.manifest, split)
         out['private_manifest_pairwise_disjoint']=True
         out['private_manifest_rows']=len(keys)
         out['private_manifest_sha256']=hashlib.sha256(args.manifest.read_bytes()).hexdigest()
